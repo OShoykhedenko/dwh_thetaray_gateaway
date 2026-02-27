@@ -1,0 +1,116 @@
+services:
+  db:
+    image: postgres:15
+    container_name: dwh_db
+    env_file: [.env]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "${POSTGRES_PORT}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ── Изолированная тестовая БД (tmpfs, не трогает prod-данные) ────────────
+  db-test:
+    image: postgres:15
+    container_name: dwh_db_test
+    environment:
+      POSTGRES_DB: dwh_test
+      POSTGRES_USER: dwh_user
+      POSTGRES_PASSWORD: dwh_pass
+    tmpfs:
+      - /var/lib/postgresql/data # данные только в RAM, сбрасываются при остановке
+    volumes:
+      - ./sql:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dwh_user -d dwh_test"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  mock-api:
+    build:
+      context: ./services/mock-api
+    env_file: [.env]
+    ports:
+      - "${MOCK_API_PORT}:8080"
+    environment:
+      MOCK_FAIL_RATE: "0"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'python -c "import urllib.request; urllib.request.urlopen(''http://localhost:8080/health'').read()"',
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  gateway:
+    build:
+      context: ./services/gateway
+    env_file: [.env]
+    depends_on:
+      db:
+        condition: service_healthy
+      mock-api:
+        condition: service_healthy
+    environment:
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT}
+      DB_NAME: ${DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      API_URL: ${API_URL}
+      TARGET_DATE: ${TARGET_DATE}
+      BATCH_SIZE: ${BATCH_SIZE}
+      CHECKPOINT_PATH: ${CHECKPOINT_PATH}
+      PYTHONPATH: /app
+    volumes:
+      - ./state:/app/state
+      - ./logs:/app/logs
+    restart: "no"
+
+  # ── Тестовый runner: ТОЛЬКО db-test, никогда не касается prod-db ─────────
+  gateway-tests:
+    build: ./services/gateway
+    env_file: [.env]
+    environment:
+      PYTHONPATH: /app
+      MOCK_FAIL_RATE: "0"
+      # ↓ перебиваем DB_* из .env — тесты всегда идут в db-test
+      DB_HOST: db-test
+      DB_NAME: dwh_test
+      CHECKPOINT_PATH: /tmp/test_checkpoint.json
+    depends_on:
+      db-test:
+        condition: service_healthy
+      mock-api:
+        condition: service_healthy
+    volumes:
+      - ./services/gateway:/app
+    working_dir: /app
+    command: >
+      sh -c "
+        find /app -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null; true &&
+        pip install -q -r requirements.txt -r requirements-dev.txt &&
+        echo '=== LINT: ruff ===' &&
+        ruff check src/ tests/ --output-format=concise &&
+        echo '=== SECURITY: bandit ===' &&
+        bandit -r src/ -ll -q &&
+        echo '=== UNIT TESTS ===' &&
+        pytest tests/unit -v -p no:warnings &&
+        echo '=== INTEGRATION TESTS ===' &&
+        pytest tests/integration -v -p no:warnings
+      "
+
+volumes:
+  postgres_data:

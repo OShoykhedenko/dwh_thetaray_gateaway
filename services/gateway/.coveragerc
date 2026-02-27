@@ -1,0 +1,9 @@
+[run]
+source = src
+omit =
+    src/main.py
+    src/logging_setup.py
+
+[report]
+fail_under = 85
+show_missing = True
